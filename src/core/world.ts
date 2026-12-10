@@ -10,7 +10,7 @@ export const tileAt = (s: GameState, p: Pos): Tile | null => (inBounds(s, p) ? s
 /** Blocks movement, lines of attack and knockback (walls, locked doors, the board edge). */
 export function isSolid(s: GameState, p: Pos): boolean {
   const t = tileAt(s, p);
-  return t === null || t === 'wall' || (t === 'door' && !s.cleared);
+  return t === null || t === 'wall' || t === 'crack' || (t === 'door' && !s.cleared);
 }
 
 export const enemyAt = (s: GameState, p: Pos): Enemy | undefined => s.enemies.find((e) => eq(e.pos, p));
@@ -35,7 +35,7 @@ export function enemyCanStand(s: GameState, p: Pos, self: Enemy): boolean {
 /** Cells the hero may walk onto. */
 export function heroCanStand(s: GameState, p: Pos): boolean {
   const t = tileAt(s, p);
-  if (t === null || t === 'wall' || t === 'pit') return false;
+  if (t === null || t === 'wall' || t === 'crack' || t === 'pit') return false;
   if (t === 'door' && !s.cleared) return false;
   return !enemyAt(s, p);
 }

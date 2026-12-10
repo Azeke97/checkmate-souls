@@ -1,12 +1,14 @@
 // Visual teaching UI: chess-book pattern diagrams, toasts and the bottom info card.
 // Principle: show, don't tell — at most one short line of text next to a picture.
 import * as Phaser from 'phaser';
+import { GAME_W } from './layout';
+import { FONT_DISPLAY, FONT_UI } from './theme';
 import type { AttackKind, Pos } from '../core/types';
 import { pieceScale, pieceTexture, PIECE_FOOT } from './pieces';
 
 export const KIND_COLOR: Record<AttackKind, number> = { melee: 0xff8a2a, projectile: 0x4a9bff, crush: 0xff2d2d };
-export const SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif';
-export const SERIF = 'Georgia, "Times New Roman", serif';
+export const SANS = FONT_UI;
+export const SERIF = FONT_DISPLAY;
 
 export interface DiagramSpec {
   piece: Parameters<typeof pieceTexture>[0];
@@ -191,29 +193,25 @@ export class Toasts {
 
     const s = this.scene;
     const W = this.width;
-    const H = 118;
-    const x0 = (s.scale.gameSize.width - W) / 2;
+    const x0 = (GAME_W - W) / 2;
     const accent = spec.accent ?? 0xd9a650;
+    const vs = 98;
+    const textX = spec.visual ? vs + 22 : 14;
+    const title = s.add.text(textX, 10, spec.title, { fontFamily: SERIF, fontSize: '21px', fontStyle: '700', color: '#f0e2c0' });
+    const body = s.add.text(textX, 40, spec.text, {
+      fontFamily: SANS,
+      fontSize: '15px',
+      color: '#e8dcc0',
+      wordWrap: { width: W - textX - 12, useAdvancedWrap: true },
+      lineSpacing: 1,
+    });
+    // the card grows with its text; the close hint sits below it
+    const H = Math.max(118, Math.ceil(body.y + body.height + 22));
     const bg = s.add.rectangle(0, 0, W, H, 0x15110e, 0.97).setOrigin(0).setStrokeStyle(2, accent, 0.9);
     bg.setInteractive({ useHandCursor: true }).on('pointerdown', () => this.dismiss());
     const parts: Phaser.GameObjects.GameObject[] = [bg];
-    const vs = H - 20;
-    let textX = 14;
-    if (spec.visual) {
-      parts.push(spec.visual(s, 10, 10, vs));
-      textX = vs + 22;
-    }
-    parts.push(
-      s.add.text(textX, 12, spec.title, { fontFamily: SERIF, fontSize: '19px', color: '#f0e2c0' }),
-      s.add.text(textX, 40, spec.text, {
-        fontFamily: SANS,
-        fontSize: '15px',
-        color: '#e8dcc0',
-        wordWrap: { width: W - textX - 12, useAdvancedWrap: true },
-        lineSpacing: 2,
-      }),
-      s.add.text(W - 10, H - 8, 'коснись, чтобы закрыть', { fontFamily: SANS, fontSize: '10px', color: '#7a705f' }).setOrigin(1, 1),
-    );
+    if (spec.visual) parts.push(spec.visual(s, 10, 10, vs));
+    parts.push(title, body, s.add.text(W - 10, H - 6, 'коснись, чтобы закрыть', { fontFamily: SANS, fontSize: '11px', color: '#7a705f' }).setOrigin(1, 1));
     const c = s.add.container(x0, this.y - 12, parts).setDepth(400).setAlpha(0);
     this.current = c;
     s.tweens.add({ targets: c, alpha: 1, y: this.y, duration: 200, ease: 'Quad.easeOut' });
@@ -255,12 +253,11 @@ export class InfoSheet {
   show(spec: SheetSpec): void {
     this.hide();
     const s = this.scene;
-    const W = s.scale.gameSize.width - 16;
-    const H = this.height;
-    const bg = s.add.rectangle(0, 0, W, H, 0x15110e, 1).setOrigin(0).setStrokeStyle(1, 0x7a6040, 1);
+    const W = GAME_W - 16;
+    const bg = s.add.rectangle(0, 0, W, 10, 0x15110e, 1).setOrigin(0).setStrokeStyle(1, 0x7a6040, 1);
     bg.setInteractive().on('pointerdown', () => this.hide());
     const parts: Phaser.GameObjects.GameObject[] = [bg];
-    parts.push(s.add.text(12, 8, spec.title, { fontFamily: SERIF, fontSize: '18px', color: '#f0e2c0' }));
+    parts.push(s.add.text(12, 6, spec.title, { fontFamily: SERIF, fontSize: '21px', fontStyle: '700', color: '#f0e2c0' }));
     if (spec.subtitle) {
       parts.push(s.add.text(W - 12, 11, spec.subtitle, { fontFamily: SANS, fontSize: '13px', color: '#b8ac94' }).setOrigin(1, 0));
     }
@@ -291,13 +288,18 @@ export class InfoSheet {
       parts.push(s.add.text(dx + dsize / 2, dy + dsize + 4, d.label, { fontFamily: SANS, fontSize: '12px', color: '#b8ac94' }).setOrigin(0.5, 0));
       dx += dsize + 14;
     }
+    // the description goes under the diagram labels; the sheet grows upward to fit it
+    let bottom = dy + dsize + 22;
     if (spec.line) {
-      parts.push(
-        s.add
-          .text(W / 2, H - 10, spec.line, { fontFamily: SANS, fontSize: '14px', color: '#e8dcc0', align: 'center', wordWrap: { width: W - 24 } })
-          .setOrigin(0.5, 1),
-      );
+      const line = s.add
+        .text(W / 2, bottom + 6, spec.line, { fontFamily: SANS, fontSize: '14px', color: '#e8dcc0', align: 'center', wordWrap: { width: W - 24 } })
+        .setOrigin(0.5, 0);
+      parts.push(line);
+      bottom = line.y + line.height;
     }
-    this.current = s.add.container(8, this.top, parts).setDepth(380);
+    const H = Math.max(this.height, Math.ceil(bottom + 10));
+    bg.setSize(W, H);
+    bg.input?.hitArea.setSize(W, H);
+    this.current = s.add.container(8, this.top + this.height - H, parts).setDepth(380);
   }
 }

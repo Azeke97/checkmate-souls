@@ -1,23 +1,30 @@
 import * as Phaser from 'phaser';
 import { ENEMIES } from '../content/enemies';
-import { HERO_BASE, WEAPONS } from '../content/weapons';
+import { HERO_BASE, WEAPON_ORDER, WEAPONS } from '../content/weapons';
 import { applyAction, previewHeroAction } from '../core/engine';
 import { eq, key } from '../core/geom';
 import { activeWeapon, attackOptions, moveOptions, type AttackOption } from '../core/hero';
-import { nextRoom, restartRoom, ROOM_COUNT, roomHint, startRun, type Run } from '../core/run';
-import type { Action, AttackKind, Enemy, EnemyKind, GameEvent, GameState, Pos } from '../core/types';
+import { nextRoom, restartRoom, ROOM_COUNT, roomHint, startRun, startTestRun, type Run } from '../core/run';
+import { FINAL_ROOMS, roomById, TEST_ROOMS } from '../content/rooms';
+import { loseRoom, pathOf, roomState, winRoom } from '../core/campaign';
+import { RINGS } from '../content/rings';
+import { session } from './session';
+import { drawFlask, drawHeart, drawRing, drawSouls } from './icons';
+import { drawDiamond, fitCamera, FONT_DISPLAY, FONT_UI, goTo, fadeIn, makeTextButton, textStyle, CSS as TCSS } from './theme';
+import type { Action, AttackKind, Enemy, EnemyKind, GameEvent, GameState, Pos, WeaponId } from '../core/types';
 import { HERO_ID } from '../core/types';
 import { enemyAt, isInCheck, threatMap, type Threat } from '../core/world';
 import { generatePieceTextures, PIECE_FOOT, pieceScale, pieceTexture } from './pieces';
 import { inPolygon, lerp, makeProjection, type Projection, type Vec, type ViewKind } from './projection';
 import { drawDiagram, drawKindTile, InfoSheet, KIND_COLOR, Toasts } from './ui';
+import { drawWeaponIcon, polyline } from './weaponIcons';
 import { enemyMoves } from '../core/ai';
 import { intentCells } from '../core/world';
 
 // ---------------------------------------------------------------- layout (portrait, 390×844)
 
-export const GAME_W = 390;
-export const GAME_H = 844;
+import { GAME_H, GAME_W } from './layout';
+export { GAME_H, GAME_W };
 const BOARD_TOP = 96;
 const BOARD_MAX_H = 562;
 const BOARD_MAX_W = 378;
@@ -25,11 +32,11 @@ const HINT_Y = 668;
 const WEAPON_Y = 736;
 const ACTIONS_Y = 798;
 
-const SERIF = 'Georgia, "Times New Roman", serif';
-const SANS = 'system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif';
+const SERIF = FONT_DISPLAY;
+const SANS = FONT_UI;
 
 const C = {
-  bg: 0x0e0c0b,
+  bg: 0x14100d,
   floorA: 0x2b2622,
   floorB: 0x3a332c,
   slab: 0x1a1512,
@@ -65,11 +72,20 @@ type Pending =
   | { type: 'button'; action: ButtonAction }
   | null;
 
+/** 'urge': the one sensible thing to press right now (an ember edge, not pressed). */
+type ButtonLook = 'off' | 'on' | 'active' | 'urge';
+
 interface Button {
   id: string;
-  bg: Phaser.GameObjects.Rectangle;
+  g: Phaser.GameObjects.Graphics;
   label: Phaser.GameObjects.Text;
   sub: Phaser.GameObjects.Text;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  look: ButtonLook;
+  pressed: boolean;
 }
 
 interface PieceView {
@@ -109,6 +125,7 @@ export class GameScene extends Phaser.Scene {
   private soulsText!: Phaser.GameObjects.Text;
   private hintText!: Phaser.GameObjects.Text;
   private weaponText!: Phaser.GameObjects.Text;
+  private weaponSub!: Phaser.GameObjects.Text;
   private buttons = new Map<string, Button>();
   private overlay: Phaser.GameObjects.Container | null = null;
   private toasts!: Toasts;
@@ -121,8 +138,26 @@ export class GameScene extends Phaser.Scene {
   private pickupG!: Phaser.GameObjects.Graphics;
   private markG!: Phaser.GameObjects.Graphics;
 
+  /** 'campaign': a room of the saved campaign; 'trial': free play with the room picker. */
+  private kind: 'campaign' | 'trial' = 'trial';
+
   constructor() {
     super('game');
+  }
+
+  init(data: { kind?: 'campaign' | 'trial' }): void {
+    this.kind = data?.kind === 'campaign' ? 'campaign' : 'trial';
+    // the scene object is reused between starts: forget everything from the last visit
+    this.busy = false;
+    this.finished = false;
+    this.overlay = null;
+    this.menu = null;
+    this.pieces = new Map();
+    this.labels = [];
+    this.buttons = new Map();
+    this.blocks = [];
+    this.mode = 'move';
+    this.pending = null;
   }
 
   get state(): GameState {
@@ -131,6 +166,7 @@ export class GameScene extends Phaser.Scene {
 
   create(): void {
     generatePieceTextures(this);
+    fitCamera(this);
     this.cameras.main.setBackgroundColor(C.bg);
     this.boardG = this.add.graphics().setDepth(0);
     this.overlayG = this.add.graphics().setDepth(1);
@@ -160,26 +196,43 @@ export class GameScene extends Phaser.Scene {
       .setAlpha(0);
     this.createButtons();
     this.input.on('pointerdown', (p: Phaser.Input.Pointer, over: Phaser.GameObjects.GameObject[]) => {
-      if (over.length === 0) this.onBoardTap(p.x, p.y);
+      if (over.length === 0) this.onBoardTap(p.worldX, p.worldY);
     });
     this.createKeys();
 
+    this.view = session.settings.view;
     const viewParam = new URLSearchParams(window.location.search).get('view');
     if (viewParam === 'iso' || viewParam === 'tilt') this.view = viewParam;
+    fadeIn(this);
+    (window as unknown as { __kf: GameScene }).__kf = this;
+    if (this.kind === 'campaign') {
+      const c = session.campaign;
+      if (!c || c.phase !== 'room' || !c.current) {
+        this.scene.start('camp');
+        return;
+      }
+      const state = roomState(c);
+      this.run = { roomIndex: -1, state, entry: structuredClone(state), test: roomById(c.current.roomId) };
+      this.enterRoom();
+      this.banner(state.roomName);
+      return;
+    }
     // ?room=N (1-based) opens a room directly: handy for testing a single room.
     const roomParam = Number(new URLSearchParams(window.location.search).get('room'));
     const startIndex = Number.isInteger(roomParam) && roomParam >= 1 && roomParam <= ROOM_COUNT ? roomParam - 1 : 0;
     this.startAt(startIndex);
-    (window as unknown as { __kf: GameScene }).__kf = this;
+    if (!roomParam) this.time.delayedCall(0, () => this.openRoomMenu());
   }
 
   /** Starts a fresh run at the given room. From room 3 on the hero already owns the spear. */
   private startAt(index: number): void {
-    this.run = startRun(index);
-    if (index >= 2) this.run.state.hero.weapons = ['sword', 'spear'];
-    this.run.entry = structuredClone(this.run.state);
+    const weapons = this.loadout ?? (index >= 2 ? (['sword', 'spear'] as WeaponId[]) : undefined);
+    this.run = startRun(index, weapons);
     this.enterRoom();
   }
+
+  /** Weapons chosen in the room menu for testing; null = the room's usual loadout. */
+  private loadout: WeaponId[] | null = null;
 
   // ------------------------------------------------------------ room picker (for testing)
 
@@ -190,36 +243,100 @@ export class GameScene extends Phaser.Scene {
     this.sheet.hide();
     this.toasts.dismiss();
     const parts: Phaser.GameObjects.GameObject[] = [];
-    const bg = this.add.rectangle(0, 0, GAME_W, GAME_H, 0x000000, 0.82).setOrigin(0).setInteractive();
+    const bg = this.add.rectangle(0, 0, GAME_W, GAME_H, 0x0c0a08, 0.97).setOrigin(0).setInteractive();
     bg.on('pointerup', () => this.closeRoomMenu());
     parts.push(bg);
     parts.push(
-      this.add.text(GAME_W / 2, 96, 'Выбор комнаты', { fontFamily: SERIF, fontSize: '26px', color: '#e8dcc0' }).setOrigin(0.5),
-      this.add.text(GAME_W / 2, 126, 'для теста · прогресс начнётся с этой комнаты', { fontFamily: SANS, fontSize: '12px', color: C.dim }).setOrigin(0.5),
+      this.add.text(GAME_W / 2, 40, 'Выбор комнаты', { fontFamily: SERIF, fontSize: '24px', color: '#e8dcc0' }).setOrigin(0.5),
+      this.add.text(GAME_W / 2, 66, 'Испытание: комнаты без похода', { fontFamily: SANS, fontSize: '13px', color: C.dim }).setOrigin(0.5),
     );
-    const rowH = 64;
+    const home = this.add.text(14, 26, '‹ Меню', textStyle(16, { color: TCSS.dim })).setPadding(8, 8, 16, 8).setInteractive({ useHandCursor: true });
+    home.on('pointerup', () => goTo(this, 'menu'));
+    parts.push(home);
+
+    // loadout: up to two weapons; none chosen = what the room normally gives
+    const lw = WEAPON_ORDER.length;
+    const cellW = (GAME_W - 40) / lw;
+    const ly = 88;
+    parts.push(this.add.text(20, ly, 'Оружие (до двух):', { fontFamily: SANS, fontSize: '13px', color: C.dim }));
+    WEAPON_ORDER.forEach((wid, k) => {
+      const on = this.loadout?.includes(wid) ?? false;
+      const x = 20 + k * cellW;
+      const box = this.add
+        .rectangle(x + 2, ly + 20, cellW - 4, 64, on ? 0x3a2a18 : 0x1c1814, 1)
+        .setOrigin(0)
+        .setStrokeStyle(on ? 2 : 1, on ? 0xd9a650 : 0x5a4830)
+        .setInteractive({ useHandCursor: true });
+      box.on('pointerup', (_p: unknown, _x: number, _y: number, ev: Phaser.Types.Input.EventData) => {
+        ev.stopPropagation();
+        const cur = this.loadout ?? [];
+        const next = cur.includes(wid) ? cur.filter((w) => w !== wid) : [...cur, wid].slice(-HERO_BASE.weaponSlots);
+        this.loadout = next.length ? next : null;
+        // rebuild on the next frame: destroying the object inside its own handler drops the next tap
+        this.time.delayedCall(0, () => {
+          this.closeRoomMenu();
+          this.openRoomMenu();
+        });
+      });
+      const icon = this.add.graphics();
+      drawWeaponIcon(icon, wid, x + cellW / 2, ly + 66, 38);
+      parts.push(
+        box,
+        icon,
+        this.add.text(x + cellW / 2, ly + 70, WEAPONS[wid].name, { fontFamily: SANS, fontSize: '11px', color: on ? '#ffe0a0' : C.dim }).setOrigin(0.5, 0),
+      );
+    });
+    parts.push(
+      this.add
+        .text(GAME_W / 2, ly + 92, this.loadout ? `в руках: ${this.loadout.map((w) => WEAPONS[w].name).join(' + ')}` : 'не выбрано — как обычно в комнате', {
+          fontFamily: SANS,
+          fontSize: '12px',
+          color: this.loadout ? '#ffe0a0' : C.dim,
+        })
+        .setOrigin(0.5, 0),
+    );
+
+    const rooms: { name: string; who: string; current: boolean; go: () => void }[] = [];
     for (let i = 0; i < ROOM_COUNT; i++) {
       const st = startRun(i).state;
-      const kinds = [...new Set(st.enemies.map((e) => e.kind))];
-      const who = kinds.map((k) => ENEMIES[k].name).join(', ');
-      const y = 156 + i * (rowH + 8);
-      const current = i === this.run.roomIndex;
+      rooms.push({
+        name: `${i + 1}. ${st.roomName}`,
+        who: [...new Set(st.enemies.map((e) => ENEMIES[e.kind].name))].join(', '),
+        current: !this.run.test && i === this.run.roomIndex,
+        go: () => this.startAt(i),
+      });
+    }
+    for (const def of [...TEST_ROOMS, ...FINAL_ROOMS]) {
+      const st = startTestRun(def, ['sword']).state;
+      rooms.push({
+        name: `★ ${def.name}`,
+        who: (def.tier === 'final' ? 'финал похода: ' : 'тест: оружие на полу, ') + [...new Set(st.enemies.map((e) => ENEMIES[e.kind].name))].join(', '),
+        current: this.run.test?.id === def.id,
+        go: () => {
+          this.run = startTestRun(def, this.loadout ?? ['sword']);
+          this.enterRoom();
+        },
+      });
+    }
+    const rowH = 54;
+    rooms.forEach((r, i) => {
+      const y = 214 + i * (rowH + 6);
       const row = this.add
-        .rectangle(20, y, GAME_W - 40, rowH, current ? 0x3a2a18 : 0x1c1814, 1)
+        .rectangle(20, y, GAME_W - 40, rowH, r.current ? 0x3a2a18 : 0x1c1814, 1)
         .setOrigin(0)
-        .setStrokeStyle(1, current ? 0xd9a650 : 0x5a4830)
+        .setStrokeStyle(1, r.current ? 0xd9a650 : 0x5a4830)
         .setInteractive({ useHandCursor: true });
       row.on('pointerup', (_p: unknown, _x: number, _y: number, ev: Phaser.Types.Input.EventData) => {
         ev.stopPropagation();
         this.closeRoomMenu();
-        this.startAt(i);
+        r.go();
       });
       parts.push(
         row,
-        this.add.text(36, y + 10, `${i + 1}. ${st.roomName}`, { fontFamily: SERIF, fontSize: '19px', color: '#e8dcc0' }),
-        this.add.text(36, y + 38, who, { fontFamily: SANS, fontSize: '13px', color: C.dim }),
+        this.add.text(34, y + 7, r.name, { fontFamily: SERIF, fontSize: '18px', color: '#e8dcc0' }),
+        this.add.text(34, y + 32, r.who, { fontFamily: SANS, fontSize: '12px', color: C.dim }),
       );
-    }
+    });
     this.menu = this.add.container(0, 0, parts).setDepth(500);
   }
 
@@ -231,19 +348,16 @@ export class GameScene extends Phaser.Scene {
   // ------------------------------------------------------------ setup
 
   private createHud(): void {
-    this.statsText = this.add.text(12, 38, '', { fontFamily: SANS, fontSize: '13px', color: C.dim }).setDepth(31);
-    this.soulsText = this.add
-      .text(GAME_W - 12, 14, '', { fontFamily: SANS, fontSize: '15px', color: '#d9c48a' })
-      .setOrigin(1, 0)
-      .setDepth(31);
+    this.statsText = this.add.text(32, 30, '', textStyle(11, { color: TCSS.dim })).setDepth(31);
+    this.soulsText = this.add.text(GAME_W - 14, 13, '', textStyle(16, { color: TCSS.gold })).setOrigin(1, 0).setDepth(31);
     this.roomText = this.add
-      .text(12, 62, '', { fontFamily: SERIF, fontSize: '20px', color: C.text })
+      .text(12, 60, '', textStyle(22, { display: true, fontStyle: '600' }))
       .setDepth(31)
       .setPadding(0, 4, 16, 6)
       .setInteractive({ useHandCursor: true });
-    this.roomText.on('pointerup', () => this.openRoomMenu());
+    this.roomText.on('pointerup', () => (this.kind === 'campaign' ? this.openPause() : this.openRoomMenu()));
     this.checkText = this.add
-      .text(GAME_W - 12, 60, 'ШАХ', { fontFamily: SERIF, fontSize: '22px', color: '#ff4a3a', fontStyle: 'bold' })
+      .text(GAME_W - 12, 60, 'Шах', textStyle(26, { display: true, fontStyle: '700', color: '#ff5a48' }))
       .setOrigin(1, 0)
       .setDepth(31)
       .setVisible(false);
@@ -258,20 +372,93 @@ export class GameScene extends Phaser.Scene {
       })
       .setOrigin(0.5, 0)
       .setDepth(31);
-    this.weaponText = this.add.text(12, WEAPON_Y - 11, '', { fontFamily: SERIF, fontSize: '17px', color: C.text }).setDepth(31);
+    this.weaponText = this.add.text(48, WEAPON_Y - 22, '', textStyle(21, { display: true, fontStyle: '700' })).setDepth(31);
+    this.weaponSub = this.add.text(48, WEAPON_Y + 4, '', textStyle(12, { color: TCSS.dim })).setDepth(31);
   }
 
   private makeButton(id: string, x: number, y: number, w: number, h: number, label: string, onTap: () => void): void {
-    const bg = this.add.rectangle(x, y, w, h, C.button).setStrokeStyle(1, 0x5a4a3a).setDepth(31);
-    bg.setInteractive({ useHandCursor: true }).on('pointerdown', () => {
-      if (this.busy || this.overlay) return;
+    const g = this.add.graphics().setDepth(31);
+    const icon = id !== 'swap';
+    const lab = this.add.text(x, icon ? y + 9 : y - 8, label, textStyle(14, { fontStyle: '700' })).setOrigin(0.5).setDepth(32);
+    const sub = this.add.text(x, icon ? y + 24 : y + 11, '', textStyle(11, { color: TCSS.dim })).setOrigin(0.5).setDepth(32);
+    const b: Button = { id, g, label: lab, sub, x, y, w, h, look: 'on', pressed: false };
+    const zone = this.add.zone(x, y, w, h).setInteractive({ useHandCursor: true }).setDepth(33);
+    zone.on('pointerdown', () => {
+      if (this.busy || this.overlay || this.menu) return;
+      b.pressed = true;
+      this.drawButton(b);
       this.sheet.hide();
       this.heroSelected = false;
       onTap();
     });
-    const lab = this.add.text(x, y - 7, label, { fontFamily: SANS, fontSize: '14px', color: C.text }).setOrigin(0.5).setDepth(32);
-    const sub = this.add.text(x, y + 13, '', { fontFamily: SANS, fontSize: '11px', color: C.dim }).setOrigin(0.5).setDepth(32);
-    this.buttons.set(id, { id, bg, label: lab, sub });
+    const release = () => {
+      if (!b.pressed) return;
+      b.pressed = false;
+      this.drawButton(b);
+    };
+    zone.on('pointerup', release);
+    zone.on('pointerout', release);
+    this.buttons.set(id, b);
+  }
+
+  /** Dark stone key; the active one glows ember. Icons are drawn, not typed. */
+  private drawButton(b: Button): void {
+    const g = b.g;
+    const { x, y, w, h } = b;
+    g.clear();
+    const left = x - w / 2;
+    const top = y - h / 2 + (b.pressed ? 1 : 0);
+    g.fillStyle(0x000000, 0.4);
+    g.fillRoundedRect(left, y - h / 2 + 3, w, h, 9);
+    const fill = b.look === 'active' ? 0x4a2a12 : b.look === 'on' ? 0x2a211b : 0x191411;
+    g.fillStyle(fill, 1);
+    g.fillRoundedRect(left, top, w, h, 9);
+    const edge = b.look === 'active' || b.look === 'urge' ? C.ember : b.look === 'on' ? 0x564434 : 0x2c241e;
+    g.lineStyle(b.look === 'active' || b.look === 'urge' ? 2 : 1, edge, 1);
+    g.strokeRoundedRect(left + 0.5, top + 0.5, w - 1, h - 1, 9);
+    if (b.look !== 'off') {
+      g.lineStyle(1, 0xffffff, 0.06);
+      g.lineBetween(left + 9, top + 1.5, left + w - 9, top + 1.5);
+    }
+    const ink = b.look === 'off' ? 0x4e4338 : b.look === 'active' ? 0xffc890 : 0xd8c8a8;
+    const iy = top + h / 2 - 12;
+    switch (b.id) {
+      case 'light':
+        g.lineStyle(3, ink, 1);
+        g.lineBetween(x - 9, iy + 8, x + 9, iy - 8);
+        break;
+      case 'heavy':
+        g.lineStyle(3, ink, 1);
+        g.lineBetween(x - 12, iy + 8, x + 4, iy - 8);
+        g.lineBetween(x - 4, iy + 8, x + 12, iy - 8);
+        break;
+      case 'guard':
+        g.fillStyle(ink, 1);
+        g.fillRoundedRect(x - 9, iy - 9, 18, 10, 2);
+        g.fillTriangle(x - 9, iy, x + 9, iy, x, iy + 11);
+        g.fillStyle(fill, 1);
+        g.fillRect(x - 1, iy - 6, 2, 12);
+        break;
+      case 'flask':
+        g.fillStyle(ink, 1);
+        g.fillRect(x - 3, iy - 10, 6, 6);
+        g.fillCircle(x, iy + 2, 8);
+        break;
+      case 'wait':
+        g.fillStyle(ink, 1);
+        g.fillTriangle(x - 7, iy - 9, x + 7, iy - 9, x, iy);
+        g.fillTriangle(x - 7, iy + 9, x + 7, iy + 9, x, iy);
+        g.fillRect(x - 8, iy - 11, 16, 2);
+        g.fillRect(x - 8, iy + 9, 16, 2);
+        break;
+      case 'swap': {
+        const other = this.state.hero.weapons.length > 1 ? this.state.hero.weapons[(this.state.hero.active + 1) % this.state.hero.weapons.length] : null;
+        if (other) drawWeaponIcon(g, other, left + 22, y + 14, 30);
+        break;
+      }
+    }
+    b.label.setColor(b.look === 'off' ? '#5a4e42' : b.look === 'active' ? '#ffd8a8' : TCSS.text);
+    b.sub.setColor(b.look === 'off' ? '#4a4038' : '#8fc89a');
   }
 
   private createButtons(): void {
@@ -286,7 +473,9 @@ export class GameScene extends Phaser.Scene {
       ['wait', 'Ждать', () => this.pressButton('wait')],
     ];
     defs.forEach(([id, label, fn], i) => this.makeButton(id, x0 + i * (w + gap), ACTIONS_Y, w, 64, label, fn));
-    this.makeButton('swap', GAME_W - 70, WEAPON_Y, 124, 44, '⇄ Сменить', () => this.doSwap());
+    this.makeButton('swap', GAME_W - 76, WEAPON_Y, 136, 48, 'Сменить', () => this.doSwap());
+    this.buttons.get('swap')!.label.setX(GAME_W - 66);
+    this.buttons.get('swap')!.sub.setX(GAME_W - 66);
   }
 
   private createKeys(): void {
@@ -306,8 +495,8 @@ export class GameScene extends Phaser.Scene {
         case '5': this.pressButton('wait'); break;
         case 'q': this.doSwap(); break;
         case 'escape': if (this.menu) this.closeRoomMenu(); else this.cancel(); break;
-        case 'l': if (this.menu) this.closeRoomMenu(); else this.openRoomMenu(); break;
-        case 'r': this.run = restartRoom(this.run); this.enterRoom(); break;
+        case 'l': if (this.menu) this.closeRoomMenu(); else if (this.kind === 'campaign') this.openPause(); else this.openRoomMenu(); break;
+        case 'r': if (this.kind === 'trial') { this.run = restartRoom(this.run); this.enterRoom(); } break;
         case 'v': this.view = this.view === 'tilt' ? 'iso' : 'tilt'; this.enterRoom(); break;
       }
     });
@@ -355,8 +544,19 @@ export class GameScene extends Phaser.Scene {
   }
 
   private strokePoly(g: Phaser.GameObjects.Graphics, pts: Vec[], width: number, color: number, alpha = 1): void {
+    // separate segments: a closed strokePoints path picks up a stray line to (0, 0)
+    // under the zoomed camera on phones
     g.lineStyle(width, color, alpha);
-    g.strokePoints(pts.map((p) => new Phaser.Math.Vector2(p.x, p.y)), true, true);
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      g.lineBetween(a.x, a.y, b.x, b.y);
+    }
+    // fill the corner gaps left between thick segments
+    if (width > 1) {
+      g.fillStyle(color, alpha);
+      for (const p of pts) g.fillCircle(p.x, p.y, width / 2);
+    }
   }
 
   /** Polygon inside a tile, in tile-local fractions (0..1), at height z. */
@@ -404,18 +604,19 @@ export class GameScene extends Phaser.Scene {
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) {
         const t = s.tiles[y][x];
-        if (t !== 'wall' && t !== 'door') continue;
+        if (t !== 'wall' && t !== 'door' && t !== 'crack') continue;
         const bg = this.add.graphics().setDepth(10 + P.depthKey(x, y) * 2);
-        this.drawBlock(bg, x, y, t === 'door' ? (s.cleared ? 'open' : 'locked') : 'wall');
+        this.drawBlock(bg, x, y, t === 'door' ? (s.cleared ? 'open' : 'locked') : t);
         this.blocks.push({ g: bg, at: { x, y } });
       }
     }
   }
 
-  private drawBlock(g: Phaser.GameObjects.Graphics, x: number, y: number, kind: 'wall' | 'locked' | 'open'): void {
+  private drawBlock(g: Phaser.GameObjects.Graphics, x: number, y: number, kind: 'wall' | 'crack' | 'locked' | 'open'): void {
     const P = this.proj;
-    const h = P.wallHeight * (kind === 'wall' ? 1 : 1.15);
-    const inset = kind === 'wall' ? 0.04 : 0.1;
+    const stone = kind === 'wall' || kind === 'crack';
+    const h = P.wallHeight * (stone ? 1 : 1.15);
+    const inset = stone ? 0.04 : 0.1;
     const u0 = x + inset;
     const u1 = x + 1 - inset;
     const v0 = y + inset;
@@ -431,7 +632,18 @@ export class GameScene extends Phaser.Scene {
 
     const [a, b, c, d] = front; // top-left, top-right, bottom-right, bottom-left
     const at = (fx: number, fy: number) => lerp(lerp(a, b, fx), lerp(d, c, fx), fy);
-    if (kind === 'wall') {
+    if (kind === 'crack') {
+      // a cracked wall: a bright jagged split through the face and the top says "break me"
+      const zig = [at(0.55, 0), at(0.42, 0.22), at(0.6, 0.45), at(0.38, 0.7), at(0.52, 1)];
+      g.lineStyle(5, 0x120c08, 1);
+      polyline(g, zig);
+      g.lineStyle(2, 0xffb060, 0.9);
+      polyline(g, zig);
+      const [ta, tb, , td] = top;
+      const tp = (fx: number, fy: number) => lerp(lerp(ta, tb, fx), lerp(td, top[2], fx), fy);
+      g.lineStyle(2, 0x120c08, 1);
+      polyline(g, [tp(0.2, 0.2), tp(0.45, 0.55), tp(0.55, 1)]);
+    } else if (kind === 'wall') {
       // masonry joints
       g.lineStyle(1, 0x241d17, 0.9);
       const m1 = at(0, 0.5);
@@ -532,14 +744,22 @@ export class GameScene extends Phaser.Scene {
       if (moveOptions(s).some((m) => eq(m, p))) {
         this.pending = { type: 'move', to: p };
         this.selectedEnemy = null;
+      } else if (this.exhausted() && !enemyAt(s, p) && !eq(p, s.hero.pos)) {
+        this.message = 'Нет выносливости на шаг. Нажми «Ждать» — она вернётся.';
+        this.pending = null;
       } else {
         const e = enemyAt(s, p);
         this.selectedEnemy = e ? e.id : null;
         this.pending = null;
         if (e) this.showEnemySheet(e);
         else if (eq(p, s.hero.pos)) {
-          this.heroSelected = true;
-          this.showHeroSheet();
+          if (this.exhausted()) {
+            // the card would cover the one thing that matters now
+            this.message = 'Выносливость кончилась: ни шагнуть, ни ударить. Нажми «Ждать» — вернёт ◆.';
+          } else {
+            this.heroSelected = true;
+            this.showHeroSheet();
+          }
         }
       }
       this.refresh();
@@ -635,7 +855,7 @@ export class GameScene extends Phaser.Scene {
     if (s.status !== 'playing') return;
     const kinds = new Set(s.enemies.filter((e) => e.intent).map((e) => e.intent!.kind));
     const kindTip: Record<AttackKind, [string, string]> = {
-      melee: ['Оранжевое — удар', 'Уйди с клетки, или «Защита»: меч парирует, копьё блокирует.'],
+      melee: ['Оранжевое — удар', 'Уйди с клетки или встань в «Защиту». Меч такой удар парирует.'],
       projectile: ['Синее — выстрел', 'Попадёт в первую фигуру на линии. Можно заблокировать.'],
       crush: ['Красное — таран', 'Не блокируется. Только уйти с клетки!'],
     };
@@ -689,14 +909,30 @@ export class GameScene extends Phaser.Scene {
     if (s.hero.stunned && action !== 'wait') this.message = 'Оглушён: можно только ждать.';
     else if (action === 'flask' && s.hero.flasks <= 0) this.message = 'Фляги пусты.';
     else if (action === 'flask' && s.hero.hp >= s.hero.maxHp) this.message = 'Здоровье полное.';
-    else if (action === 'guard' && s.hero.stamina < HERO_BASE.guardCost) this.message = 'Не хватает выносливости.';
+    else if (action === 'guard' && s.hero.stamina < WEAPONS[activeWeapon(s)].guardCost) this.message = 'Не хватает выносливости.';
     else this.pending = { type: 'button', action };
     this.refresh();
   }
 
+  /** True when the hero cannot even take a step: only waiting (or a flask) is left. */
+  private exhausted(s: GameState = this.state): boolean {
+    return s.status === 'playing' && !s.hero.stunned && s.hero.stamina < HERO_BASE.moveCost;
+  }
+
+  private swapArmed = false;
+
   private doSwap(): void {
     this.message = null;
-    const r = applyAction(this.state, { type: 'swap' });
+    const probe = applyAction(this.state, { type: 'swap' });
+    // a swap that leaves nothing for a step asks once more
+    if (!probe.error && this.exhausted(probe.state) && !this.swapArmed) {
+      this.swapArmed = true;
+      this.message = 'После смены не останется выносливости даже на шаг — этот ход придётся ждать. Нажми «Сменить» ещё раз, если уверен.';
+      this.refresh();
+      return;
+    }
+    this.swapArmed = false;
+    const r = probe;
     if (r.error) {
       this.message = r.error + '.';
     } else {
@@ -709,6 +945,7 @@ export class GameScene extends Phaser.Scene {
   }
 
   private cancel(): void {
+    this.swapArmed = false;
     this.mode = 'move';
     this.pending = null;
     this.selectedEnemy = null;
@@ -717,6 +954,7 @@ export class GameScene extends Phaser.Scene {
   }
 
   private async perform(action: Action): Promise<void> {
+    this.swapArmed = false;
     const r = applyAction(this.state, action);
     this.pending = null;
     this.mode = 'move';
@@ -748,6 +986,20 @@ export class GameScene extends Phaser.Scene {
   }
 
   private advanceRoom(): void {
+    if (this.kind === 'campaign') {
+      const c = session.campaign;
+      if (c) session.save(winRoom(c, this.state));
+      this.busy = true;
+      this.time.delayedCall(350, () => goTo(this, 'camp'));
+      return;
+    }
+    if (this.run.test) {
+      // a test room has no next room: play it again
+      this.run = restartRoom(this.run);
+      this.enterRoom();
+      this.banner('Ещё раз');
+      return;
+    }
     const next = nextRoom(this.run);
     if (!next) {
       this.finished = true;
@@ -762,6 +1014,7 @@ export class GameScene extends Phaser.Scene {
   // ------------------------------------------------------------ overlays
 
   private showOverlay(kind: 'dead' | 'finished'): void {
+    if (kind === 'dead' && this.kind === 'campaign') return this.campaignDeath();
     const bg = this.add.rectangle(GAME_W / 2, GAME_H / 2, GAME_W, GAME_H, 0x000000, 0.78);
     const title =
       kind === 'dead'
@@ -782,8 +1035,69 @@ export class GameScene extends Phaser.Scene {
     this.tweens.add({ targets: this.overlay, alpha: 1, duration: 400 });
   }
 
+  /** The campaign decides what a death costs; this shows it. */
+  private campaignDeath(): void {
+    const before = session.campaign;
+    if (!before) return;
+    const c = loseRoom(before, this.state);
+    session.save(c);
+    const rule = pathOf(c).death;
+    const sub =
+      rule === 'room'
+        ? 'Комната начнётся заново.\nЗдоровье и фляги восстановлены.'
+        : rule === 'candle'
+          ? this.state.souls > 0
+            ? `${this.state.souls} душ остались на месте гибели.\nВернись за ними — от последней свечи.`
+            : 'Путь начнётся от последней свечи.'
+          : 'Гамбит не прощает.\nПоход окончен.';
+    const bg = this.add.rectangle(GAME_W / 2, GAME_H / 2, GAME_W, GAME_H, 0x0a0705, 0.86);
+    const title = this.add.text(GAME_W / 2, 320, 'Ты пал', textStyle(54, { display: true, fontStyle: '600', color: '#c8463a' })).setOrigin(0.5);
+    const text = this.add.text(GAME_W / 2, 400, sub, textStyle(16, { align: 'center', lineSpacing: 4, color: TCSS.text })).setOrigin(0.5);
+    const tap = this.add.text(GAME_W / 2, 480, 'Коснись, чтобы продолжить', textStyle(14, { color: TCSS.dim })).setOrigin(0.5);
+    this.overlay = this.add.container(0, 0, [bg, title, text, tap]).setDepth(450).setAlpha(0);
+    this.tweens.add({ targets: this.overlay, alpha: 1, duration: 500 });
+  }
+
+  /** Pause: back to the game or to the title (the room will start over). */
+  private openPause(): void {
+    if (this.busy || this.overlay || this.menu) return;
+    this.sheet.hide();
+    this.toasts.dismiss();
+    const c = session.campaign;
+    const bg = this.add.rectangle(0, 0, GAME_W, GAME_H, 0x0a0705, 0.92).setOrigin(0).setInteractive();
+    const parts: Phaser.GameObjects.GameObject[] = [bg];
+    parts.push(this.add.text(GAME_W / 2, 250, 'Пауза', textStyle(40, { display: true, fontStyle: '600' })).setOrigin(0.5));
+    if (c) {
+      const p = pathOf(c);
+      parts.push(this.add.text(GAME_W / 2, 296, `${p.name}, комната ${c.step + 1} из ${p.steps.length}`, textStyle(15, { color: TCSS.dim })).setOrigin(0.5));
+      const rg = this.add.graphics();
+      parts.push(rg);
+      this.state.hero.rings.forEach((r, i) => {
+        const y = 346 + i * 64;
+        drawRing(rg, 52, y + 14, 11, r);
+        parts.push(this.add.text(76, y, RINGS[r].name, textStyle(18, { display: true, fontStyle: '700' })));
+        parts.push(this.add.text(76, y + 24, RINGS[r].text, textStyle(13, { color: TCSS.dim, wordWrap: { width: GAME_W - 100 } })));
+      });
+    }
+    const resume = makeTextButton(this, GAME_W / 2, 560, 300, 56, 'Вернуться в бой', () => this.closeRoomMenu(), { primary: true });
+    const quit = makeTextButton(this, GAME_W / 2, 626, 300, 56, 'В главное меню', () => goTo(this, 'menu'), { sub: 'комната начнётся заново' });
+    parts.push(resume.container, quit.container);
+    this.menu = this.add.container(0, 0, parts).setDepth(500);
+  }
+
   private overlayTap(): void {
     if (!this.overlay || this.overlay.alpha < 0.9) return;
+    if (this.kind === 'campaign') {
+      const c = session.campaign;
+      this.overlay.destroy();
+      this.overlay = null;
+      if (c && c.phase === 'room' && c.current) {
+        const state = roomState(c);
+        this.run = { ...this.run, state, entry: structuredClone(state) };
+        this.enterRoom();
+      } else goTo(this, 'camp');
+      return;
+    }
     this.overlay.destroy();
     this.overlay = null;
     if (this.finished) {
@@ -857,7 +1171,9 @@ export class GameScene extends Phaser.Scene {
     v.grid = { ...pos };
     v.image.setScale(pieceScale(pw));
     v.badge.setPosition(pw * 0.36, -pw * 1.05);
-    v.container.setPosition(x, y).setDepth(this.standDepth(pos)).setAlpha(1).setScale(1).setAngle(0);
+    // elites (the captain) stand a head taller than the rest
+    const big = kind !== 'hero' && ENEMIES[kind].elite ? 1.22 : 1;
+    v.container.setPosition(x, y).setDepth(this.standDepth(pos)).setAlpha(1).setScale(big).setAngle(0);
     v.bars.clear();
     v.badge.setText('');
     v.intentG.clear();
@@ -879,6 +1195,16 @@ export class GameScene extends Phaser.Scene {
         v.bars.fillRect(bx + i * pseg + 0.5, by + 5, Math.max(1, pseg - 1), 2);
       }
       if (e.stun > 0) v.badge.setText('✶');
+      // bleed charges: red drops under the bars, the third one bursts
+      for (let i = 0; i < e.bleed; i++) {
+        const dx = bx + 3 + i * 8;
+        const dy = by + 13;
+        v.bars.fillStyle(0x000000, 0.6);
+        v.bars.fillCircle(dx, dy, 4);
+        v.bars.fillStyle(0xd0202a, 1);
+        v.bars.fillCircle(dx, dy, 3);
+        v.bars.fillTriangle(dx - 2.6, dy - 1, dx + 2.6, dy - 1, dx, dy - 6);
+      }
       // intent bubble above the head: colour = attack type, number = damage
       if (e.intent) {
         const r = Math.max(9, pw * 0.17);
@@ -896,6 +1222,8 @@ export class GameScene extends Phaser.Scene {
         v.bars.strokeEllipse(0, 0, pw * 1.2, pw * 1.2 * (this.proj.kind === 'tilt' ? 0.36 : 0.5));
       }
     } else {
+      // the weapon in hand, held at the hero's side
+      drawWeaponIcon(v.intentG, activeWeapon(this.state), pw * 0.36, -pw * 0.05, pw * 0.62);
       if (this.state.hero.guard) v.badge.setText('⛨');
       if (this.state.hero.stunned) v.badge.setText('✶');
     }
@@ -931,14 +1259,33 @@ export class GameScene extends Phaser.Scene {
       g.fillEllipse(c.x, c.y, w * 1.1, w * 1.1 * ry);
       g.lineStyle(2, 0xffd070, 0.9);
       g.strokeEllipse(c.x, c.y, w * 1.1, w * 1.1 * ry);
-      // a spear stuck in the floor
-      const top = c.y - w * 1.15;
-      g.lineStyle(4, 0x3a2414, 1);
-      g.lineBetween(c.x + 1, c.y, c.x + 1 + w * 0.08, top);
-      g.lineStyle(3, 0x8a5a30, 1);
-      g.lineBetween(c.x, c.y, c.x + w * 0.08, top);
-      g.fillStyle(0xe8e8e8, 1);
-      g.fillTriangle(c.x + w * 0.08 - w * 0.07, top + 2, c.x + w * 0.08 + w * 0.07, top + 2, c.x + w * 0.08, top - w * 0.22);
+      drawWeaponIcon(g, pk.item, c.x, c.y, w * 1.1);
+    }
+    const ry = this.proj.kind === 'tilt' ? 0.36 : 0.5;
+    const stain = this.state.bloodstain;
+    if (stain) {
+      const c = this.cellCenter(stain.pos);
+      const w = this.pieceWidth(stain.pos);
+      g.fillStyle(0x7a1410, 0.85);
+      g.fillEllipse(c.x, c.y, w * 0.95, w * 0.95 * ry);
+      g.fillEllipse(c.x + w * 0.3, c.y + w * 0.08, w * 0.35, w * 0.35 * ry);
+      g.fillStyle(0xe8dcb0, 0.9);
+      g.fillCircle(c.x, c.y - w * 0.12, w * 0.1);
+      g.fillTriangle(c.x - w * 0.1, c.y - w * 0.14, c.x + w * 0.1, c.y - w * 0.14, c.x + w * 0.03, c.y - w * 0.36);
+    }
+    const at = this.state.reinforce?.at;
+    if (at && this.state.status === 'playing') {
+      const c = this.cellCenter(at);
+      const w = this.pieceWidth(at);
+      g.lineStyle(2, 0xe0782a, 0.95);
+      for (let i = 0; i < 8; i++) {
+        const a0 = (i / 8) * Math.PI * 2;
+        g.beginPath();
+        g.arc(c.x, c.y, w * 0.5, a0, a0 + Math.PI / 8);
+        g.strokePath();
+      }
+      g.fillStyle(0xe0782a, 0.18);
+      g.fillEllipse(c.x, c.y, w, w * ry);
     }
   }
 
@@ -1074,15 +1421,37 @@ export class GameScene extends Phaser.Scene {
       for (const m of moveOptions(s)) {
         const c = this.cellCenter(m);
         const r = this.pieceWidth(m) * 0.13;
-        this.markG.fillStyle(0x000000, 0.4);
-        this.markG.fillEllipse(c.x, c.y + 1.5, r * 2 + 3, r * (this.proj.kind === 'tilt' ? 1.4 : 1) + 3);
-        this.markG.fillStyle(C.move, 0.75);
-        this.markG.fillEllipse(c.x, c.y, r * 2, r * (this.proj.kind === 'tilt' ? 1.4 : 1));
+        const ry = this.proj.kind === 'tilt' ? 1.4 : 1;
+        // a dark rim keeps the dot readable over light figures and weapons on the floor
+        this.markG.fillStyle(0x000000, 0.85);
+        this.markG.fillEllipse(c.x, c.y, r * 2 + 5, r * ry + 5);
+        this.markG.fillStyle(C.move, 0.95);
+        this.markG.fillEllipse(c.x, c.y, r * 2, r * ry);
       }
     } else {
+      // Show only what can be chosen. The swept area appears once a choice is tapped
+      // (the preview), otherwise overlapping areas of every option turn into noise.
+      const swept = new Set<string>();
       for (const o of attackOptions(s, this.mode === 'heavy')) {
+        if (o.moveTo && eq(o.moveTo, o.target)) {
+          // a leap (the dagger dance): mark the landing cell and how many it would catch
+          const caught = o.cells.filter((c) => enemyAt(s, c)).length;
+          const c = this.cellCenter(o.target);
+          const w = this.pieceWidth(o.target);
+          const ry = this.proj.kind === 'tilt' ? 0.36 : 0.5;
+          this.markG.fillStyle(0x000000, 0.6);
+          this.markG.fillEllipse(c.x, c.y, w * 0.9 + 4, w * 0.9 * ry + 4);
+          this.markG.fillStyle(0xffd070, 0.9);
+          this.markG.fillEllipse(c.x, c.y, w * 0.9, w * 0.9 * ry);
+          this.label(c.x, c.y, `×${caught}`, '#2b1d13', 14, [0.5, 0.5]);
+          this.labels[this.labels.length - 1].setStroke('#ffd070', 0).setDepth(141);
+          continue;
+        }
         for (const cell of o.cells) {
-          this.strokePoly(g, this.tilePoly(cell.x, cell.y, [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]), 2, 0xffe0a0, 0.7);
+          const k = key(cell);
+          if (eq(cell, o.target) || swept.has(k)) continue;
+          swept.add(k);
+          this.strokePoly(g, this.tilePoly(cell.x, cell.y, [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]), 2, 0xffe0a0, 0.5);
         }
         this.strokePoly(g, this.proj.quad(o.target.x, o.target.y), 3, 0xffd070, 1);
       }
@@ -1117,35 +1486,45 @@ export class GameScene extends Phaser.Scene {
     const h = s.hero;
     const g = this.hudG;
     g.clear();
-    // HP
-    const hpW = 150;
+    // top strip: health, stamina, flasks, souls
+    g.fillStyle(0x0c0907, 0.85);
+    g.fillRect(0, 0, GAME_W, 50);
+    g.lineStyle(1, 0x3a2e24, 1);
+    g.lineBetween(0, 50.5, GAME_W, 50.5);
+    drawHeart(g, 18, 21, 8);
+    const hpW = Math.min(120, h.maxHp * 12);
     const seg = hpW / h.maxHp;
     for (let i = 0; i < h.maxHp; i++) {
-      g.fillStyle(i < h.hp ? C.hp : 0x2a1a18, 1);
-      g.fillRect(12 + i * seg, 14, seg - 2, 12);
+      g.fillStyle(i < h.hp ? C.hp : 0x2e1c18, 1);
+      g.fillRoundedRect(32 + i * seg, 14, seg - 2, 12, 2);
     }
-    // stamina diamonds
-    for (let i = 0; i < h.maxStamina; i++) {
-      const x = 176 + i * 16;
-      const y = 20;
-      g.fillStyle(i < h.stamina ? C.stamina : 0x1e2a20, 1);
-      g.fillTriangle(x, y - 7, x + 6, y, x - 6, y);
-      g.fillTriangle(x, y + 7, x + 6, y, x - 6, y);
+    if (h.hp < h.maxHp) {
+      g.fillStyle(0xffffff, 0.08);
+      g.fillRect(32, 14, h.hp * seg, 4);
     }
-    // flasks
-    for (let i = 0; i < h.maxFlasks; i++) {
-      const x = 286 + i * 12;
-      g.fillStyle(i < h.flasks ? 0xd9a650 : 0x3a3020, 1);
-      g.fillRect(x - 2, 10, 4, 4);
-      g.fillCircle(x, 21, 5);
-    }
-    this.statsText.setText(`HP ${h.hp}/${h.maxHp}   Выносливость ${h.stamina}/${h.maxStamina}   Фляги ${h.flasks}`);
-    this.soulsText.setText(`Души ${s.souls}`);
-    this.roomText.setText(`${s.roomName}  ·  ${this.run.roomIndex + 1}/${ROOM_COUNT}  ▾`);
+    const sx = 32 + hpW + 14;
+    for (let i = 0; i < h.maxStamina; i++) drawDiamond(g, sx + i * 13, 20, 6.5, i < h.stamina ? C.stamina : 0x1e2a20);
+    const fx = sx + h.maxStamina * 13 + 8;
+    for (let i = 0; i < h.maxFlasks; i++) drawFlask(g, fx + i * 12, 21, 5.5, i < h.flasks);
+    this.statsText.setText(`${h.hp}/${h.maxHp}`);
+    this.soulsText.setText(`${s.souls}`);
+    drawSouls(g, GAME_W - 14 - this.soulsText.width - 11, 22, 7);
+    // the weapon in hand, beside its name
+    drawWeaponIcon(g, activeWeapon(s), 26, WEAPON_Y + 18, 38);
+    const c = session.campaign;
+    if (this.kind === 'campaign' && c) this.roomText.setText(`${s.roomName}  ${c.step + 1}/${pathOf(c).steps.length}`);
+    else this.roomText.setText(this.run.test ? `${s.roomName}  тест` : `${s.roomName}  ${this.run.roomIndex + 1}/${ROOM_COUNT}`);
     this.checkText.setVisible(s.status === 'playing' && isInCheck(s));
+    // a chevron says the title opens a menu; the rings worn follow it
+    const rx = this.roomText.x + this.roomText.width - 8;
+    g.lineStyle(2, 0x9a8c76, 1);
+    g.lineBetween(rx, 75, rx + 5, 80);
+    g.lineBetween(rx + 5, 80, rx + 10, 75);
+    h.rings.forEach((r, i) => drawRing(g, rx + 30 + i * 22, 78, 7, r));
 
     const w = WEAPONS[activeWeapon(s)];
-    this.weaponText.setText(`${w.name} — ${w.piece}`);
+    this.weaponText.setText(w.name);
+    this.weaponSub.setText(`ходит как ${w.piece}`);
     this.hintText.setText(this.hint());
   }
 
@@ -1155,21 +1534,26 @@ export class GameScene extends Phaser.Scene {
     const w = WEAPONS[activeWeapon(s)];
     const set = (id: string, enabled: boolean, active: boolean, sub: string, label?: string) => {
       const b = this.buttons.get(id)!;
-      b.bg.setFillStyle(active ? C.buttonOn : enabled ? C.button : C.buttonOff);
-      b.bg.setStrokeStyle(active ? 2 : 1, active ? 0xe0a050 : 0x5a4a3a);
-      b.label.setColor(enabled ? C.text : '#5a5248');
+      b.look = active ? 'active' : enabled ? 'on' : 'off';
       if (label) b.label.setText(label);
       b.sub.setText(sub);
+      this.drawButton(b);
     };
     const confirm = (a: ButtonAction) => this.pending?.type === 'button' && this.pending.action === a;
     const canAct = s.status === 'playing' && !h.stunned;
     set('light', canAct && h.stamina >= w.light.cost, this.mode === 'light', `◆${w.light.cost}`);
     set('heavy', canAct && h.stamina >= w.heavy.cost, this.mode === 'heavy', `◆${w.heavy.cost}`);
-    set('guard', canAct && h.stamina >= HERO_BASE.guardCost, confirm('guard'), confirm('guard') ? 'ещё раз' : '◆1', confirm('guard') ? 'Точно?' : 'Защита');
+    set('guard', canAct && h.stamina >= w.guardCost, confirm('guard'), confirm('guard') ? 'ещё раз' : `◆${w.guardCost}`, confirm('guard') ? 'Точно?' : 'Защита');
     set('flask', canAct && h.flasks > 0 && h.hp < h.maxHp, confirm('flask'), confirm('flask') ? 'ещё раз' : `+${h.flaskHeal}`, confirm('flask') ? 'Точно?' : 'Фляга');
     set('wait', s.status === 'playing', confirm('wait'), confirm('wait') ? 'ещё раз' : '+2◆', confirm('wait') ? 'Точно?' : 'Ждать');
+    if (this.exhausted() && !confirm('wait')) {
+      const b = this.buttons.get('wait')!;
+      b.look = 'urge';
+      this.drawButton(b);
+    }
     const other = h.weapons.length > 1 ? WEAPONS[h.weapons[(h.active + 1) % h.weapons.length]] : null;
-    set('swap', !!other && !h.swapped && h.stamina >= HERO_BASE.swapCost && canAct, false, other ? `на «${other.name}» ◆${HERO_BASE.swapCost}` : 'нет второго оружия');
+    const free = h.rings.includes('twinBlades');
+    set('swap', !!other && (free || (!h.swapped && h.stamina >= HERO_BASE.swapCost)) && canAct, false, other ? `${other.name}  ${free ? 'даром' : `◆${HERO_BASE.swapCost}`}` : 'одно оружие');
   }
 
   private hint(): string {
@@ -1190,10 +1574,16 @@ export class GameScene extends Phaser.Scene {
       };
       return `${text[p.action]} Нажми ещё раз для подтверждения.`;
     }
+    if (this.exhausted() && this.mode === 'move')
+      return 'Выносливость кончилась: ни шагнуть, ни ударить. Нажми «Ждать» — вернёт ◆, и следующий ход будет свободен.';
     // the info card shows everything about a selected piece
     if (this.selectedEnemy !== null || this.heroSelected) return '';
     if (s.hero.stunned) return 'Защита сломана — ты оглушён. Этот ход можно только ждать.';
-    if (this.mode !== 'move') return this.mode === 'heavy' ? 'Тяжёлая атака: выбери цель (обведена).' : 'Атака: выбери цель (обведена).';
+    if (this.mode !== 'move') {
+      if (this.mode === 'heavy' && activeWeapon(s) === 'daggers')
+        return 'Танец: прыжок конём и удар по всем клеткам вокруг. Выбери, куда прыгнуть. Цифра — сколько врагов заденешь.';
+      return this.mode === 'heavy' ? 'Тяжёлая атака: выбери цель (обведена).' : 'Атака: выбери цель (обведена).';
+    }
     if (s.cleared) return 'Комната очищена. Дверь открыта.';
     if (isInCheck(s)) return 'ШАХ: ты под ударом. Уйди с подсвеченной клетки, защищайся или убей врага.';
     if (s.turn <= 3) return roomHint(this.run);
@@ -1369,15 +1759,52 @@ export class GameScene extends Phaser.Scene {
           break;
         case 'pickup': {
           const w = WEAPONS[e.item];
-          this.toasts.once({
+          this.toasts.show({
             id: `weapon:${e.item}`,
             title: `${w.name} — ходит как ${w.piece}`,
-            text: 'Смени оружие кнопкой ⇄ (2◆). Коснись себя — покажу, как бьёт.',
-            visual: (sc, x, y, size) => drawDiagram(sc, x, y, size, 7, { piece: 'hero', moves: w.diagrams.moves }),
+            text: e.dropped
+              ? `${WEAPONS[e.dropped].name} осталось на полу — можно вернуться за ним. Коснись себя — покажу удары.`
+              : 'Смени оружие кнопкой ⇄ (2◆). Коснись себя — покажу, как бьёт.',
+            visual: (sc, x, y, size) => drawDiagram(sc, x, y, size, 0, { piece: 'hero', moves: w.diagrams.moves }),
           });
-        }
-          this.floatText(this.posOf(HERO_ID, prev), `${WEAPONS[e.item].name}!`, '#ffe070', 18);
+          this.floatText(this.posOf(HERO_ID, prev), `${w.name}!`, '#ffe070', 18);
+          this.drawPickups();
           await this.wait(250);
+          break;
+        }
+        case 'backstab':
+          this.floatText(this.posOf(e.id, prev), 'в спину ×2', '#ffd040', 15);
+          this.toasts.once({
+            id: 'backstab',
+            title: 'Удар в спину',
+            text: 'Кинжалы бьют вдвое сильнее того, кто целится не в тебя.',
+            accent: 0xffd040,
+          });
+          break;
+        case 'bleed':
+          this.floatText(this.posOf(e.id, prev), `кровь ${e.stacks}/3`, '#ff5060', 13);
+          this.toasts.once({
+            id: 'bleed',
+            title: 'Кровотечение',
+            text: 'Капли под врагом копятся. Третья взрывается: −4.',
+            accent: 0xd0202a,
+          });
+          break;
+        case 'bleedBurst':
+          this.floatText(this.posOf(e.id, prev), 'КРОВЬ', '#ff3040', 20);
+          this.cameras.main.shake(120, 0.005);
+          await this.flashCells([this.posOf(e.id, prev)], 0xd0202a);
+          break;
+        case 'feint':
+          this.floatText(this.posOf(HERO_ID, prev), 'ФИНТ — мимо', '#c0e0ff', 17);
+          this.toasts.once({ id: 'feint', title: 'Финт', text: 'Первый удар по тебе в этот ход прошёл мимо. Остальные попадут.', accent: 0xc0e0ff });
+          await this.wait(160);
+          break;
+        case 'crackBroken':
+          this.cameras.main.shake(180, 0.01);
+          this.floatText(e.at, 'стена рухнула', '#ffb060', 14);
+          this.drawBoard();
+          await this.wait(150);
           break;
         case 'roomCleared':
           this.banner('Комната очищена');
@@ -1443,6 +1870,33 @@ export class GameScene extends Phaser.Scene {
           this.tweens.add({ targets: this.phaseText, alpha: 1, duration: 150 });
           await this.wait(220);
           break;
+        case 'ring':
+          this.floatText(this.posOf(HERO_ID, prev), RINGS[e.ring].name.replace('Кольцо ', ''), '#e0c070', 14);
+          break;
+        case 'souls':
+          this.floatText(this.posOf(HERO_ID, prev), `+${e.amount} душ`, '#e8dcb0', 18);
+          this.drawPickups();
+          await this.wait(200);
+          break;
+        case 'summon':
+          this.drawPickups();
+          this.toasts.once({
+            id: 'reinforce',
+            title: 'Из ворот идёт подмога',
+            text: 'На отмеченной клетке скоро встанет ещё один враг. Чем дольше бой, тем их больше.',
+            accent: 0xe0782a,
+          });
+          break;
+        case 'reinforce': {
+          this.syncPieces();
+          const v = this.pieces.get(e.id);
+          if (v) {
+            v.container.setAlpha(0).y -= 20;
+            await this.tween({ targets: v.container, alpha: 1, y: '+=20', duration: 300, ease: 'Cubic.easeOut' });
+          }
+          this.drawPickups();
+          break;
+        }
         case 'intent':
         case 'recover':
         case 'exit':

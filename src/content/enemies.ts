@@ -28,6 +28,8 @@ export interface EnemyDef {
   souls: number;
   /** Light attacks deal at most 1 damage while not stunned. */
   shield?: boolean;
+  /** Elite: a room's climax. Drawn larger. */
+  elite?: boolean;
   description: string;
   /** One short line for the first-encounter card (people skip long text). */
   short: string;
@@ -87,6 +89,18 @@ export const ENEMIES: Record<EnemyKind, EnemyDef> = {
       'Держится на расстоянии хода конём и прыгает на тебя буквой «Г» (2). Укусив, отскакивает назад. Промахнувшись, приземляется и раскрывается (оглушена). После прыжка ход отдыхает.',
     short: 'Прыгает на тебя буквой «Г». Увернись — и бей, пока она открыта.',
     diagram: { moves: KNIGHT_JUMPS, attacks: KNIGHT_JUMPS, kind: 'melee' },
+  },
+  captain: {
+    kind: 'captain',
+    name: 'Капитан Стражи',
+    hp: 14,
+    poise: 6,
+    souls: 250,
+    elite: true,
+    description:
+      'Элита. Ходит на 1 клетку в любую сторону. Комбо: сначала дуга из 3 клеток (оранжевая, 3), следующим ходом — сокрушение одной клетки (красное, 4). Парирование дуги оглушает и прерывает комбо.',
+    short: 'Сначала рубит дугой, потом сокрушает. Парируй дугу.',
+    diagram: { moves: KING, attacks: [{ x: -1, y: -1 }, { x: 0, y: -1 }, { x: 1, y: -1 }], kind: 'melee' },
   },
 };
 

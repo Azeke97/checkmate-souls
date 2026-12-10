@@ -140,8 +140,37 @@ function drawHound(c: Ctx): void {
   poly(c, [[14, 34], [17.5, 34], [15.5, 39]], '#ece4d4');
 }
 
+/** Elite: a captain of the dead guard in blackened iron with a bone crest and a greatsword. */
+function drawCaptain(c: Ctx): void {
+  const IRON = '#4a4640';
+  const IRON_DARK = '#2a2622';
+  plinth(c, IRON, IRON_DARK);
+  // greatsword planted at the side
+  c.fillStyle = '#5a3a22';
+  c.fillRect(49, 34, 3, 10);
+  c.fillStyle = '#c9a24a';
+  c.fillRect(45, 33, 11, 2.5);
+  poly(c, [[48.5, 32], [52.5, 32], [50.5, 2]], '#d8d8dc');
+  // cloak and body
+  poly(c, [[14, 64], [50, 64], [44, 36], [20, 36]], '#5a1c18');
+  poly(c, [[19, 64], [45, 64], [41, 38], [23, 38]], IRON);
+  // pauldrons
+  ellipse(c, 19, 38, 7, 5, IRON);
+  ellipse(c, 45, 38, 7, 5, IRON);
+  ellipse(c, 32, 37, 12, 3.5, IRON);
+  // helmet
+  rrect(c, 21, 14, 22, 24, 6, IRON);
+  c.fillStyle = '#e0782a';
+  c.fillRect(24, 23, 16, 3);
+  c.fillStyle = IRON_DARK;
+  c.fillRect(31, 26, 2, 9);
+  // bone crest
+  poly(c, [[27, 15], [37, 15], [35, 4], [32, 1], [29, 4]], BONE);
+}
+
 const DRAW: Record<EnemyKind | 'hero', (c: Ctx) => void> = {
   hero: drawHero,
+  captain: drawCaptain,
   pawn: drawPawn,
   shield: drawShield,
   spearman: drawSpearman,

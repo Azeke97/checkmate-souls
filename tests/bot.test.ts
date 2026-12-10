@@ -1,10 +1,11 @@
 // A greedy one-ply bot plays every room. It is not smart; if even it can clear a room,
 // the room is at least winnable. (A real balance simulator comes at milestone M5.)
 import { describe, expect, it } from 'vitest';
-import { ROOMS } from '../src/content/rooms';
+import { FINAL_ROOMS, POOL_ROOMS, ROOMS, type RoomDef } from '../src/content/rooms';
+import { PATHS } from '../src/core/campaign';
 import { applyAction } from '../src/core/engine';
 import { attackOptions, moveOptions } from '../src/core/hero';
-import { createRoom, newCarry } from '../src/core/state';
+import { createRoom, newCarry, type Carry, type EnemyMods } from '../src/core/state';
 import type { Action, GameState } from '../src/core/types';
 import { isInCheck, threatMap } from '../src/core/world';
 
@@ -59,8 +60,12 @@ function lookahead(s: GameState): number {
   return best;
 }
 
-function playRoom(index: number, weapons: ('sword' | 'spear')[]): GameState {
-  let s = createRoom(ROOMS[index], { ...newCarry(), weapons });
+export function playRoom(index: number, weapons: ('sword' | 'spear')[]): GameState {
+  return playDef(ROOMS[index], { ...newCarry(), weapons });
+}
+
+export function playDef(def: RoomDef, carry: Carry, mods?: EnemyMods): GameState {
+  let s = createRoom(def, carry, mods);
   for (let turn = 0; turn < 200 && s.status === 'playing'; turn++) {
     let best: GameState | null = null;
     let bestV = -Infinity;
@@ -106,3 +111,16 @@ describe('every room can be cleared by a simple bot', () => {
     expect(s.status, `room ${ROOMS[i].id}: hp ${s.hero.hp}, enemies left ${s.enemies.length}`).toBe('exited');
   });
 });
+
+describe('campaign rooms: the bot clears each on the pawn path and on the knight path', () => {
+  // every room a campaign can offer, with that path's reinforcements
+  const rooms = [...ROOMS.filter((r) => r.tier), ...POOL_ROOMS, ...FINAL_ROOMS];
+  it.each(rooms.map((r) => [r.id, r] as const))('room %s', (_id, def) => {
+    for (const path of [PATHS.pawn, PATHS.knight]) {
+      const carry = { ...newCarry(), hp: path.maxHp, maxHp: path.maxHp, flasks: path.flasks, maxFlasks: path.flasks, weapons: ['sword', 'spear'] as ('sword' | 'spear')[] };
+      const s = playDef(def, carry, { ...path.mods, reinforce: def.tier ? path.reinforce[def.tier] : undefined });
+      expect(s.status, `${def.id} on ${path.id}: hp ${s.hero.hp}, enemies left ${s.enemies.length}, turn ${s.turn}`).toBe('exited');
+    }
+  });
+});
+

@@ -54,7 +54,7 @@ describe('fuzz: random play never breaks the rules', () => {
     for (let seed = 1; seed <= 40; seed++) {
       const rand = rng(seed * 7919);
       let s = createRoom(def, {
-        hp: 10, maxHp: 10, maxStamina: 6, flasks: 3, maxFlasks: 3, flaskHeal: 4, weapons: ['sword', 'spear'], active: 0, souls: 0,
+        hp: 10, maxHp: 10, maxStamina: 6, flasks: 3, maxFlasks: 3, flaskHeal: 4, weapons: ['sword', 'spear'], active: 0, souls: 0, rings: [],
       });
       for (let turn = 0; turn < 120 && s.status === 'playing'; turn++) {
         const options = legalActions(s);

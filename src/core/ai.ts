@@ -74,6 +74,18 @@ export function attackFrom(s: GameState, e: Enemy, pos: Pos): IntentDraft | null
       if (!clearBetween(s, e, pos, line.dir, line.dist, false)) return null;
       return { attack: 'charge', kind: 'crush', damage: 3, dir: line.dir };
     }
+    case 'captain': {
+      if (cheb(pos, hero) !== 1) return null;
+      // combo: an orange arc, then (next phase) a red crush. A parry resets it.
+      if (e.attackCount % 2 === 1) return { attack: 'captainCrush', kind: 'crush', damage: 4, offsets: [rel] };
+      const arc =
+        rel.x === 0
+          ? [-1, 0, 1].map((x) => ({ x, y: rel.y }))
+          : rel.y === 0
+            ? [-1, 0, 1].map((y) => ({ x: rel.x, y }))
+            : [{ x: rel.x, y: 0 }, rel, { x: 0, y: rel.y }];
+      return { attack: 'captainArc', kind: 'melee', damage: 3, offsets: arc };
+    }
     case 'crossbow': {
       const line = lineTo(pos, hero);
       if (!line || line.dist > CROSSBOW_RANGE) return null;
@@ -96,6 +108,7 @@ export function enemyMoves(s: GameState, e: Enemy, from: Pos): Pos[] {
     case 'shield':
       return DIRS4.map((d) => add(from, d)).filter(ok);
     case 'crossbow':
+    case 'captain':
       return DIRS8.map((d) => add(from, d)).filter(ok);
     case 'hound':
       return KNIGHT.map((d) => add(from, d)).filter(ok);
@@ -172,4 +185,3 @@ export function declare(s: GameState, e: Enemy): boolean {
   e.intent = { ...draft, order: s.nextOrder++ };
   return true;
 }
-

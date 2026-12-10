@@ -5,16 +5,20 @@ export interface Pos {
   y: number;
 }
 
-export type Tile = 'floor' | 'wall' | 'pit' | 'door';
+/** crack: a cracked wall, solid until a hammer breaks it. */
+export type Tile = 'floor' | 'wall' | 'pit' | 'door' | 'crack';
 
-export type WeaponId = 'sword' | 'spear';
+export type WeaponId = 'sword' | 'spear' | 'daggers' | 'scythe' | 'hammer';
 
-export type EnemyKind = 'pawn' | 'shield' | 'spearman' | 'crossbow' | 'hound';
+export type EnemyKind = 'pawn' | 'shield' | 'spearman' | 'crossbow' | 'hound' | 'captain';
+
+/** Rings change the rules (docs/02-content.md, 2.2). */
+export type RingId = 'butcher' | 'vengeance' | 'twinBlades' | 'keeper' | 'ironWill' | 'hunter' | 'patience' | 'glass';
 
 /** melee: blockable and parryable; projectile: blockable only; crush: dodge only. */
 export type AttackKind = 'melee' | 'projectile' | 'crush';
 
-export type EnemyAttackId = 'pawnStrike' | 'shieldStrike' | 'shieldBash' | 'charge' | 'bolt' | 'leap';
+export type EnemyAttackId = 'pawnStrike' | 'shieldStrike' | 'shieldBash' | 'charge' | 'bolt' | 'leap' | 'captainArc' | 'captainCrush';
 
 /**
  * A declared (telegraphed) enemy attack. It is attached to the enemy: offsets and
@@ -51,6 +55,8 @@ export interface Enemy {
   cooldown: number;
   /** Attacks performed so far (for cycles such as the shield bash). */
   attackCount: number;
+  /** Bleed charges (scythe). The third one bursts for BLEED_BURST damage. */
+  bleed: number;
 }
 
 export interface Hero {
@@ -73,6 +79,11 @@ export interface Hero {
   parryUsed: boolean;
   /** Guard was broken: next turn the hero may only wait. */
   stunned: boolean;
+  rings: RingId[];
+  /** Ring of Vengeance: the next attack deals +2. */
+  vengeance: boolean;
+  /** Ring of Patience: heals left in this room. */
+  patience: number;
 }
 
 export interface Pickup {
@@ -81,6 +92,26 @@ export interface Pickup {
 }
 
 export type Status = 'playing' | 'dead' | 'exited';
+
+/**
+ * Pressure: waiting is never free. Every `every` turns another enemy steps in through the
+ * gate, until `kinds` runs out. Its cell is shown two turns ahead (`at`).
+ */
+export interface Reinforce {
+  every: number;
+  /** Enemies still to come, in order. */
+  kinds: EnemyKind[];
+  /** Turn on which the next one arrives. */
+  next: number;
+  /** Where it will appear (shown from two turns before). */
+  at: Pos | null;
+}
+
+/** Souls left where the hero died; stepping on the cell takes them back. */
+export interface Bloodstain {
+  pos: Pos;
+  souls: number;
+}
 
 export interface GameState {
   roomId: string;
@@ -98,6 +129,11 @@ export interface GameState {
   status: Status;
   nextId: number;
   nextOrder: number;
+  bloodstain?: Bloodstain;
+  /** Harder paths: more enemies keep arriving through the gate (see engine, reinforce). */
+  reinforce?: Reinforce;
+  /** Toughening applied to every enemy of this room, reinforcements included. */
+  mods?: { hp: number; poise: number };
 }
 
 export type Action =
@@ -134,7 +170,16 @@ export type GameEvent =
   | { t: 'guard'; weapon: WeaponId }
   | { t: 'wait' }
   | { t: 'swap'; weapon: WeaponId }
-  | { t: 'pickup'; item: WeaponId }
+  | { t: 'pickup'; item: WeaponId; dropped?: WeaponId }
+  | { t: 'bleed'; id: number; stacks: number }
+  | { t: 'bleedBurst'; id: number }
+  | { t: 'feint' }
+  | { t: 'ring'; ring: RingId; text: string }
+  | { t: 'souls'; amount: number }
+  | { t: 'summon'; at: Pos }
+  | { t: 'reinforce'; id: number; at: Pos }
+  | { t: 'backstab'; id: number }
+  | { t: 'crackBroken'; at: Pos }
   | { t: 'intent'; id: number }
   | { t: 'enemyPhase' }
   | { t: 'roomCleared' }
